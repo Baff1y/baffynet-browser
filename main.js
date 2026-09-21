@@ -1,7 +1,12 @@
 const { app, BrowserWindow, Menu, ipcMain, session, shell, globalShortcut } = require('electron');
 const path = require('path');
+const { pathToFileURL } = require('url');
 const fs = require('fs');
 const fsPromises = require('fs').promises;
+
+if (process.platform === 'win32') {
+  app.setAppUserModelId('com.baffynet.browser');
+}
 
 let mainWindow;
 let extensions = [];
@@ -11,6 +16,7 @@ let historyEnabled = true;
 let browsingHistory = [];
 let keybindsFile;
 let blocklistFile;
+let isolatedSession;
 
 function addToHistory(url, title) {
   if (!historyEnabled || !url || url.startsWith('javascript:') || url.startsWith('about:') || url.startsWith('data:')) return;
@@ -82,6 +88,10 @@ const setupGlobalWindowOpenHandler = () => {
       contents.setWindowOpenHandler(({ url }) => {
         try {
           if (mainWindow && url && !url.startsWith('javascript:') && !url.startsWith('about:')) {
+            if (!/^https?:\/\//i.test(url)) {
+              mainWindow.webContents.send('app-launch-request', url);
+              return { action: 'deny' };
+            }
             mainWindow.webContents.send('create-new-tab', url)
             return { action: 'deny' }
           }
@@ -90,12 +100,29 @@ const setupGlobalWindowOpenHandler = () => {
         }
         return { action: 'deny' }
       })
+
+      contents.on('will-navigate', (event, url) => {
+        if (url && !/^https?:\/\//i.test(url) && !url.startsWith('file:')) {
+          event.preventDefault();
+          mainWindow?.webContents.send('app-launch-request', url);
+        }
+      });
       
       // Track page navigation for history
       contents.on('did-finish-load', () => {
+        if (contents.session && typeof contents.session.isPersistent === 'function' && !contents.session.isPersistent()) return;
         const url = contents.getURL();
         const title = contents.getTitle();
         addToHistory(url, title);
+      });
+
+      // Allow websites using the Fullscreen API to use the whole browser window.
+      contents.on('enter-html-full-screen', () => {
+        setWebsiteFullscreen(true);
+      });
+
+      contents.on('leave-html-full-screen', () => {
+        setWebsiteFullscreen(false);
       });
     } catch (err) {
       // В некоторых старых/специальных webContents метод может отсутствовать
@@ -103,12 +130,31 @@ const setupGlobalWindowOpenHandler = () => {
   })
 }
 
+function setWebsiteFullscreen(isFullscreen) {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (mainWindow.isFullScreen() !== isFullscreen) mainWindow.setFullScreen(isFullscreen);
+  mainWindow.webContents.send('website-fullscreen', isFullscreen);
+}
+
+
+function toggleFullscreen() {
+  if (!mainWindow) return;
+  mainWindow.setFullScreen(!mainWindow.isFullScreen());
+}
 
 function createWindow() {
+  const windowIcon = process.platform === 'win32'
+    ? path.join(__dirname, 'public', 'icon.ico')
+    : process.platform === 'darwin'
+      ? path.join(__dirname, 'public', 'icon.icns')
+      : path.join(__dirname, 'public', 'logo.png');
+
   mainWindow = new BrowserWindow({
     width: 1200,
     height: 800,
-    icon: path.join(__dirname, 'public', 'icon.png'),
+    frame: false,
+    fullscreenable: true,
+    icon: windowIcon,
     autoHideMenuBar: true,
     webPreferences: {
       nodeIntegration: false,
@@ -120,6 +166,14 @@ function createWindow() {
   });
 
   mainWindow.loadFile('public/index.html');
+  mainWindow.on('maximize', () => mainWindow.webContents.send('window-maximized', true));
+  mainWindow.on('unmaximize', () => mainWindow.webContents.send('window-maximized', false));
+  mainWindow.on('enter-full-screen', () => {
+    mainWindow.webContents.send('website-fullscreen', true);
+  });
+  mainWindow.on('leave-full-screen', () => {
+    mainWindow.webContents.send('website-fullscreen', false);
+  });
   loadExtensions();
 
   // Если приложение было запущено с URL (deep link), откроем его в новой вкладке
@@ -135,9 +189,21 @@ function createWindow() {
       mainWindow.webContents.send('con');
       mainWindow.focus();
     });
+
+    globalShortcut.register('F11', () => {
+      toggleFullscreen();
+    });
+
+    globalShortcut.register('Alt+Enter', () => {
+      toggleFullscreen();
+    });
   });
 
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (!/^https?:\/\//i.test(url)) {
+      mainWindow.webContents.send('app-launch-request', url);
+      return { action: 'deny' };
+    }
     mainWindow.webContents.send('create-new-tab', url);
     return { action: 'deny' };
   });
@@ -188,38 +254,36 @@ function createWindow() {
     });
   });
 
+  ipcMain.handle('cancel-download', (event, downloadId) => {
+    const download = activeDownloads.get(String(downloadId));
+    if (!download) return false;
+
+    try {
+      // Electron safely ignores cancel() after the item has already finished.
+      download.item.cancel();
+      return true;
+    } catch (error) {
+      console.error('cancel-download error', error);
+      return false;
+    }
+  });
+
   // Permission handling: prompt UI for geolocation / media (camera/microphone)
   const permissionsStore = new Map(); // key: `${origin}|${permission}` -> boolean
-  const permissionsFile = path.join(app.getPath('userData'), 'permissions.json');
-
-  async function loadPermissions() {
-    try {
-      const content = await fsPromises.readFile(permissionsFile, 'utf8');
-      const obj = JSON.parse(content || '{}');
-      for (const k of Object.keys(obj)) permissionsStore.set(k, obj[k]);
-    } catch (e) {
-      // ignore missing file or parse errors
-    }
-  }
-
-  async function savePermissions() {
-    try {
-      const obj = {};
-      for (const [k, v] of permissionsStore) obj[k] = v;
-      await fsPromises.writeFile(permissionsFile, JSON.stringify(obj, null, 2), 'utf8');
-    } catch (err) {
-      console.error('savePermissions error', err);
-    }
-  }
-
-  // load previously saved permissions (don't block startup)
-  loadPermissions().catch(() => {});
-
+  const mediaDeviceStore = new Map(); // key: `${origin}|media` -> selected device IDs
   const permissionRequestHandler = (webContents, permission, callback, details) => {
     const origin = details && details.requestingUrl ? new URL(details.requestingUrl).origin : (webContents.getURL && webContents.getURL()) || 'unknown';
     const key = `${origin}|${permission}`;
 
+    // The browser UI needs a temporary stream to render the device preview.
+    if (webContents === mainWindow.webContents && permission === 'media') {
+      return callback(true);
+    }
+
     if (permissionsStore.has(key)) {
+      if (permission === 'media' && mediaDeviceStore.has(key)) {
+        webContents.send('media-device-preferences', mediaDeviceStore.get(key));
+      }
       return callback(permissionsStore.get(key));
     }
 
@@ -241,7 +305,10 @@ function createWindow() {
       if (resp && resp.requestId === requestId) {
         clearTimeout(timeout);
         permissionsStore.set(key, !!resp.allow);
-        savePermissions().catch(err => console.error('savePermissions error', err));
+        if (permission === 'media' && resp.devices) {
+          mediaDeviceStore.set(key, resp.devices);
+          webContents.send('media-device-preferences', resp.devices);
+        }
         callback(!!resp.allow);
         ipcMain.removeListener('permission-response', responseHandler);
       }
@@ -251,6 +318,7 @@ function createWindow() {
   };
 
   session.defaultSession.setPermissionRequestHandler(permissionRequestHandler);
+  if (isolatedSession) isolatedSession.setPermissionRequestHandler(permissionRequestHandler);
 
   // Exposed helpers for renderer to check or request permission programmatically
   ipcMain.handle('check-permission', (event, tabId, permissionType, origin) => {
@@ -276,7 +344,9 @@ function createWindow() {
         if (resp && resp.requestId === requestId) {
           clearTimeout(timeout);
           permissionsStore.set(key, !!resp.allow);
-          savePermissions().catch(err => console.error('savePermissions error', err));
+          if (permissionType === 'media' && resp.devices) {
+            mainWindow.webContents.send('media-device-preferences', resp.devices);
+          }
           resolve(!!resp.allow);
           ipcMain.removeListener('permission-response', responseHandler);
         }
@@ -302,13 +372,16 @@ function createWindow() {
   function handleKeybindsAction(action) {
     switch (action) {
       case 'open-help':
-        mainWindow.webContents.send('create-new-tab', 'https://baffynet.rf.gd/help.html');
+        mainWindow.webContents.send('open-hotkeys-menu');
         break;
       case 'toggle-theme':
         mainWindow.webContents.send('toggle-theme');
         break;
       case 'toggle-history':
         mainWindow.webContents.send('toggle-history');
+        break;
+      case 'open-history':
+        mainWindow.webContents.send('open-history');
         break;
       case 'open-devtools':
         mainWindow.webContents.send('show-devtools');
@@ -323,6 +396,9 @@ function createWindow() {
         shell.openPath('C:/Program Files/BaffyNet/PrivacyNet.exe')
           .then(result => { if (result) console.error('error while opening:', result); });
         break;
+      case 'private-tab':
+        mainWindow.webContents.send('create-private-tab');
+        break;
       case 'set-default':
         mainWindow.webContents.send('create-new-tab', 'https://baffynet.rf.gd/test.html');
         break;
@@ -332,8 +408,8 @@ function createWindow() {
       case 'open-blocker':
         mainWindow.webContents.send('open-blocker');
         break;
-      case 'open-split-view':
-        mainWindow.webContents.send('open-split-view');
+      case 'open-request-inspector':
+        mainWindow.webContents.send('open-request-inspector');
         break;
       case 'open-tabs':
         mainWindow.webContents.send('con');
@@ -433,7 +509,10 @@ async function loadExtensions() {
   }
 }
 
-app.whenReady().then(createWindow);
+app.whenReady().then(() => {
+  isolatedSession = session.fromPartition('persist:baffynet', { cache: true });
+  createWindow();
+});
 
 ipcMain.on('open-extensions-folder', async () => {
   const extensionsPath = 'C:\\Program Files\\BaffyNet\\Addons';
@@ -459,8 +538,8 @@ ipcMain.on('reload-extensions', () => {
   loadExtensions();
 });
 
-ipcMain.on('create-new-tab', (event, url = 'https://baffynet.rf.gd/readme.html') => {
-  mainWindow.webContents.send('create-new-tab', url);
+ipcMain.on('create-new-tab', (event, url = pathToFileURL(path.join(__dirname, 'public', 'homepage.html')).href) => {
+  mainWindow.webContents.send('create-new-tab', url);ra
 });
 
 ipcMain.on('close-current-tab', () => {
@@ -499,8 +578,50 @@ ipcMain.on('exit-split-view', () => {
   mainWindow.webContents.send('exit-split-view');
 });
 
+ipcMain.on('set-website-fullscreen', (event, isFullscreen) => {
+  setWebsiteFullscreen(isFullscreen);
+});
+
 ipcMain.on('update-title', (event, title) => {
   mainWindow.setTitle(`BaffyNet - ${title}`);
+});
+
+ipcMain.on('window-minimize', () => {
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.minimize();
+});
+
+ipcMain.handle('window-toggle-maximize', () => {
+  if (!mainWindow || mainWindow.isDestroyed()) return false;
+  if (mainWindow.isMaximized()) {
+    mainWindow.unmaximize();
+  } else {
+    mainWindow.maximize();
+  }
+  return mainWindow.isMaximized();
+});
+
+ipcMain.on('window-close', () => {
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.close();
+});
+
+ipcMain.handle('open-external-app', async (event, targetUrl) => {
+  if (typeof targetUrl !== 'string' || !targetUrl.trim()) {
+    throw new Error('An application URL is required');
+  }
+
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(targetUrl);
+  } catch {
+    throw new Error('Invalid application URL');
+  }
+
+  if (['http:', 'https:', 'javascript:', 'data:', 'file:'].includes(parsedUrl.protocol)) {
+    throw new Error('URL does not identify an external application');
+  }
+
+  await shell.openExternal(parsedUrl.toString());
+  return true;
 });
 
 ipcMain.on('check-tabs-count', (event, count) => {
@@ -522,16 +643,17 @@ const defaultKeybinds = {
   devtools: { key: 'd', ctrl: true, shift: false, action: 'open-devtools' },
   homepage: { key: 'q', ctrl: true, shift: false, action: 'open-homepage' },
   search: { key: 'j', ctrl: true, shift: false, action: 'open-search' },
-  privacy: { key: 'm', ctrl: true, shift: false, action: 'open-privacy' },
+  privacy: { key: 'm', ctrl: true, shift: true, action: 'open-privacy' },
+  privateTab: { key: 'm', ctrl: true, shift: false, action: 'private-tab' },
   defaultBrowser: { key: '7', ctrl: true, shift: false, action: 'set-default' },
-   addons: { key: 'e', ctrl: true, shift: true, action: 'open-addons' },
+  addons: { key: 'a', ctrl: true, shift: true, action: 'open-addons' },
    history: { key: 'e', ctrl: true, shift: false, action: 'toggle-history' },
 
    tabs: { key: 'k', ctrl: true, shift: false, action: 'open-tabs' },
    keybinds: { key: 'h', ctrl: true, shift: false, action: 'open-keybinds' },
    newTab: { key: 't', ctrl: true, shift: false, action: 'new-tab' },
    closeTab: { key: 'w', ctrl: true, shift: false, action: 'close-tab' },
-   splitView: { key: 'x', ctrl: true, shift: false, action: 'open-split-view' },
+  requestInspector: { key: 'x', ctrl: true, shift: false, action: 'open-request-inspector' },
 switchTab0: { key: '0', ctrl: true, shift: false, action: 'switch-tab-0' },
    switchTab1: { key: '1', ctrl: true, shift: false, action: 'switch-tab-1' },
    switchTab2: { key: '2', ctrl: true, shift: false, action: 'switch-tab-2' },
@@ -542,9 +664,10 @@ switchTab0: { key: '0', ctrl: true, shift: false, action: 'switch-tab-0' },
    switchTab7: { key: '7', ctrl: true, shift: false, action: 'switch-tab-7' },
    switchTab8: { key: '8', ctrl: true, shift: false, action: 'switch-tab-8' },
    switchTab9: { key: '9', ctrl: true, shift: false, action: 'switch-tab-9' },
-  reopenTab: { key: 't', ctrl: true, shift: true, action: 'undo-action' },
+  reopenTab: { key: 'e', ctrl: true, shift: true, action: 'undo-action' },
 blocker: { key: 'b', ctrl: true, shift: false, action: 'open-blocker' },
-    textToSpeech: { key: 'p', ctrl: true, shift: false, action: 'text-to-speech' }
+    textToSpeech: { key: 'p', ctrl: true, shift: true, action: 'text-to-speech' },
+    openHistory: { key: 'p', ctrl: true, shift: false, action: 'open-history' }
 };
 
 let customKeybinds = {};
@@ -554,6 +677,13 @@ async function loadKeybinds() {
   try {
     const content = await fsPromises.readFile(keybindsFile, 'utf8');
     customKeybinds = JSON.parse(content || '{}');
+    if (customKeybinds.splitView?.key === 'x' &&
+        customKeybinds.splitView.ctrl === true &&
+        customKeybinds.splitView.shift === false) {
+      delete customKeybinds.splitView;
+      customKeybinds.requestInspector = { key: 'x', ctrl: true, shift: false, action: 'open-request-inspector' };
+      await saveKeybinds();
+    }
   } catch (e) {
     customKeybinds = {};
     await saveKeybinds();
@@ -610,6 +740,16 @@ ipcMain.handle('show-item-in-folder', (event, filePath) => {
 // ==================== BLOCKER SYSTEM ====================
 let blockedSites = new Set();
 let blockerListener = null;
+const requestLog = new Map();
+function normalizeBlockedSite(site) {
+  if (!site || typeof site !== 'string') return '';
+  try {
+    const value = site.includes('://') ? new URL(site).hostname : site;
+    return value.trim().toLowerCase().replace(/^www\./, '').replace(/\/$/, '');
+  } catch (error) {
+    return '';
+  }
+}
 
 function loadBlocklist() {
   return (async () => {
@@ -652,13 +792,43 @@ function isUrlBlocked(url) {
 }
 
 function applyBlockerToSession() {
-  if (!session.defaultSession) return;
-  if (blockerListener) {
-    try { session.defaultSession.webRequest.onBeforeRequest.removeListener(blockerListener); } catch (e) {}
-  }
+  const browserSessions = [session.defaultSession, isolatedSession].filter(Boolean);
+  if (!browserSessions.length) return;
+  browserSessions.forEach(browserSession => {
+    if (blockerListener) {
+      try { browserSession.webRequest.onBeforeRequest.removeListener(blockerListener); } catch (e) {}
+    }
+  });
   blockerListener = (details, callback) => {
     try {
       const url = new URL(details.url);
+      if (url.protocol === 'http:' || url.protocol === 'https:') {
+        let pageOrigin = details.initiator || '';
+        try {
+          const owner = require('electron').webContents.fromId(details.webContentsId);
+          pageOrigin = new URL(owner.getURL()).origin;
+        } catch (e) {}
+
+        if (pageOrigin) {
+          const entries = requestLog.get(pageOrigin) || [];
+          const existing = entries.find(entry => entry.url === details.url);
+          if (existing) {
+            existing.lastSeen = Date.now();
+            existing.count += 1;
+          } else {
+            entries.unshift({
+              url: details.url,
+              domain: url.hostname,
+              resourceType: details.resourceType || 'other',
+              method: details.method || 'GET',
+              count: 1,
+              lastSeen: Date.now()
+            });
+          }
+          requestLog.set(pageOrigin, entries.slice(0, 200));
+        }
+      }
+
       const hostname = url.hostname.toLowerCase();
       for (const blocked of blockedSites) {
         if (hostname === blocked || hostname.endsWith('.' + blocked)) {
@@ -667,22 +837,32 @@ function applyBlockerToSession() {
           return;
         }
       }
+
     } catch (e) {}
     callback({ cancel: false });
   };
-  session.defaultSession.webRequest.onBeforeRequest({ urls: ['<all_urls>'] }, blockerListener);
+  browserSessions.forEach(browserSession => {
+    browserSession.webRequest.onBeforeRequest({ urls: ['<all_urls>'] }, blockerListener);
+  });
+
 }
 
 function setupNavigationBlocker() {
-  if (!session.defaultSession) return;
-  session.defaultSession.webContents.on('will-navigate', (webContents, url) => {
-    if (isUrlBlocked(url)) {
+  const browserSessions = [session.defaultSession, isolatedSession].filter(Boolean);
+  if (!browserSessions.length) return;
+
+  app.on('web-contents-created', (event, webContents) => {
+    if (!browserSessions.includes(webContents.session)) return;
+
+    webContents.on('will-navigate', (navigationEvent, url) => {
+      if (!isUrlBlocked(url)) return;
+
       console.log('Blocked navigation to:', url);
-      webContents.stop();
+      navigationEvent.preventDefault();
       webContents.loadURL('data:text/html,' + encodeURIComponent(
         '<html><head><title>Blocked</title></head><body style="background:#25242b;color:#f0f0f0;font-family:sans-serif;display:flex;justify-content:center;align-items:center;height:100vh;margin:0;"><div style="text-align:center;"><h1>(X) SmartBlocker</h1><p>This site has been blocked by BaffyNet Browser.</p><p style="color:#888;">Press Ctrl+B to manage blocked sites</p></div></body></html>'
       ));
-    }
+    });
   });
 }
 
@@ -692,7 +872,7 @@ ipcMain.handle('get-blocked-sites', () => {
 
 ipcMain.handle('add-blocked-site', async (event, site) => {
   if (site && site.trim()) {
-    const normalized = site.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/^www\./, '').replace(/\/.*$/, '');
+    const normalized = normalizeBlockedSite(site);
     if (normalized && !blockedSites.has(normalized)) {
       blockedSites.add(normalized);
       await saveBlocklist();
@@ -705,11 +885,12 @@ ipcMain.handle('add-blocked-site', async (event, site) => {
 });
 
 ipcMain.handle('remove-blocked-site', async (event, site) => {
-  if (site && blockedSites.has(site.toLowerCase())) {
-    blockedSites.delete(site.toLowerCase());
+  const normalized = normalizeBlockedSite(site);
+  if (normalized && blockedSites.has(normalized)) {
+    blockedSites.delete(normalized);
     await saveBlocklist();
     applyBlockerToSession();
-    console.log('Removed from blocklist:', site);
+    console.log('Removed from blocklist:', normalized);
     return true;
   }
   return false;
@@ -719,12 +900,30 @@ ipcMain.handle('is-site-blocked', (event, url) => {
   return isUrlBlocked(url);
 });
 
+ipcMain.handle('get-request-log', (event, pageUrl) => {
+  try {
+    const origin = new URL(pageUrl || '').origin;
+    return requestLog.get(origin) || [];
+  } catch (error) {
+    return [];
+  }
+});
+
+ipcMain.handle('block-request-site', async (event, site) => {
+  const normalized = normalizeBlockedSite(site);
+  if (!normalized || blockedSites.has(normalized)) return false;
+  blockedSites.add(normalized);
+  await saveBlocklist();
+  applyBlockerToSession();
+  return true;
+});
+
 // Initialize blocker when app is ready
 app.whenReady().then(async () => {
   keybindsFile = path.join(app.getPath('userData'), 'keybinds.json');
   blocklistFile = path.join(app.getPath('userData'), 'blocklist.json');
   
-  loadBlocklist();
+  loadBlocklist().catch(error => console.error('Blocklist initialization error:', error));
   setupNavigationBlocker();
   loadKeybinds().catch(() => {});
 });

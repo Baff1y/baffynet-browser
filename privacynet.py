@@ -28,7 +28,7 @@ class NoCacheBrowser(QMainWindow):
         self.browser.setPage(page)
 
         self.setCentralWidget(self.browser)
-        self.browser.load(QUrl("https://google.com"))
+        self.browser.load(QUrl("https://baffynet.rf.gd"))
 
         # Создаем панель инструментов с кнопками и строкой ввода URL
         navtb = QToolBar("Navigation")

@@ -2,6 +2,7 @@ const { contextBridge, ipcRenderer } = require('electron')
 
 contextBridge.exposeInMainWorld('electronAPI', {
   onCreateNewTab: (callback) => ipcRenderer.on('create-new-tab', callback),
+  onCreatePrivateTab: (callback) => ipcRenderer.on('create-private-tab', callback),
   onCloseCurrentTab: (callback) => ipcRenderer.on('close-current-tab', callback),
   onShowDevTools: (callback) => ipcRenderer.on('show-devtools', callback),
   onOpenUrlPrompt: (callback) => ipcRenderer.on('open-url-prompt', callback),
@@ -11,6 +12,12 @@ contextBridge.exposeInMainWorld('electronAPI', {
   onChangeHomePage: (callback) => ipcRenderer.on('change-home-page', callback),
   onChangeNewTabPage: (callback) => ipcRenderer.on('change-new-tab-page', callback),
   updateTitle: (title) => ipcRenderer.send('update-title', title),
+  minimizeWindow: () => ipcRenderer.send('window-minimize'),
+  toggleMaximizeWindow: () => ipcRenderer.invoke('window-toggle-maximize'),
+  closeWindow: () => ipcRenderer.send('window-close'),
+  onWindowMaximized: (callback) => ipcRenderer.on('window-maximized', callback),
+  onAppLaunchRequest: (callback) => ipcRenderer.on('app-launch-request', callback),
+  openExternalApp: (url) => ipcRenderer.invoke('open-external-app', url),
   checkTabsCount: (count) => ipcRenderer.send('check-tabs-count', count),
   onReloadPage: (callback) => ipcRenderer.on('reload-page', callback),
   onGoBack: (callback) => ipcRenderer.on('go-back', callback),
@@ -37,14 +44,17 @@ contextBridge.exposeInMainWorld('electronAPI', {
   checkPermission: (tabId, permissionType, origin) => ipcRenderer.invoke('check-permission', tabId, permissionType, origin),
   onPermissionRequest: (callback) => ipcRenderer.on('permission-request', callback),
   onPermissionResponse: (callback) => ipcRenderer.on('permission-response', callback),
-  sendPermissionResponse: (requestId, allow) => ipcRenderer.send('permission-response', { requestId, allow }),
+  sendPermissionResponse: (requestId, allow, devices = {}) => ipcRenderer.send('permission-response', { requestId, allow, devices }),
   
   // Функции для блокировщика сайтов
   onOpenBlocker: (callback) => ipcRenderer.on('open-blocker', callback),
+  onOpenRequestInspector: (callback) => ipcRenderer.on('open-request-inspector', callback),
   getBlockedSites: () => ipcRenderer.invoke('get-blocked-sites'),
   addBlockedSite: (site) => ipcRenderer.invoke('add-blocked-site', site),
   removeBlockedSite: (site) => ipcRenderer.invoke('remove-blocked-site', site),
   isSiteBlocked: (url) => ipcRenderer.invoke('is-site-blocked', url),
+  getRequestLog: (pageUrl) => ipcRenderer.invoke('get-request-log', pageUrl),
+  blockRequestSite: (site) => ipcRenderer.invoke('block-request-site', site),
   
   // Ctrl+K menu handler
   onCon: (callback) => ipcRenderer.on('con', callback),
@@ -52,12 +62,13 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // Ctrl+H hotkeys menu handler
   onOpenHotkeysMenu: (callback) => ipcRenderer.on('open-hotkeys-menu', callback),
   
-  // Ctrl+X split view handlers
+  // Split view handlers
   onOpenSplitView: (callback) => ipcRenderer.on('open-split-view', callback),
   onExitSplitView: (callback) => ipcRenderer.on('exit-split-view', callback),
 
   // History functions
   onToggleHistory: (callback) => ipcRenderer.on('toggle-history', callback),
+  onOpenHistory: (callback) => ipcRenderer.on('open-history', callback),
   onHistoryUpdated: (callback) => ipcRenderer.on('history-updated', callback),
   getHistory: () => ipcRenderer.invoke('get-history'),
   toggleHistory: () => ipcRenderer.invoke('toggle-history'),
@@ -73,5 +84,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   onCustomHotkeys: (callback) => ipcRenderer.on('custom-hotkeys', callback),
   
   // Text to speech handler
-  onTextToSpeech: (callback) => ipcRenderer.on('text-to-speech', callback)
+  onTextToSpeech: (callback) => ipcRenderer.on('text-to-speech', callback),
+  onWebsiteFullscreen: (callback) => ipcRenderer.on('website-fullscreen', callback),
+  setWebsiteFullscreen: (isFullscreen) => ipcRenderer.send('set-website-fullscreen', !!isFullscreen)
 })
