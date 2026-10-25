@@ -7,6 +7,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   onShowDevTools: (callback) => ipcRenderer.on('show-devtools', callback),
   onOpenUrlPrompt: (callback) => ipcRenderer.on('open-url-prompt', callback),
   onOpenSearchEnginePrompt: (callback) => ipcRenderer.on('open-search-engine-prompt', callback),
+  onOpenPasscodeSystem: (callback) => ipcRenderer.on('open-passcode-system', callback),
   onToggleTheme: (callback) => ipcRenderer.on('toggle-theme', callback),
   onSwitchToTab: (callback) => ipcRenderer.on('switch-to-tab', callback),
   onChangeHomePage: (callback) => ipcRenderer.on('change-home-page', callback),
@@ -23,6 +24,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
   onGoBack: (callback) => ipcRenderer.on('go-back', callback),
   onGoForward: (callback) => ipcRenderer.on('go-forward', callback),
   onUndoAction: (callback) => ipcRenderer.on('undo-action', callback),
+  getPasscodeStatus: () => ipcRenderer.invoke('get-passcode-status'),
+  unlockPasscode: (passcode) => ipcRenderer.invoke('unlock-passcode', passcode),
+  setPasscode: (passcode) => ipcRenderer.invoke('set-passcode', passcode),
+  removePasscode: () => ipcRenderer.invoke('remove-passcode'),
   
   openExtensionsFolder: () => ipcRenderer.send('open-extensions-folder'),
   showExtensionPopup: (extensionId) => ipcRenderer.send('show-extension-popup', extensionId),
@@ -32,6 +37,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   
   onOpenExtensionsShop: (callback) => ipcRenderer.on('open-extensions-shop', callback),
   
+  onDownloadStarted: (callback) => ipcRenderer.on('download-started', callback),
   onDownloadProgress: (callback) => ipcRenderer.on('download-progress', callback),
   onDownloadComplete: (callback) => ipcRenderer.on('download-complete', callback),
   onDownloadError: (callback) => ipcRenderer.on('download-error', callback),
@@ -43,6 +49,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   requestPermission: (tabId, permissionType, origin, force = false) => ipcRenderer.invoke('request-permission', tabId, permissionType, origin, force),
   checkPermission: (tabId, permissionType, origin) => ipcRenderer.invoke('check-permission', tabId, permissionType, origin),
   onPermissionRequest: (callback) => ipcRenderer.on('permission-request', callback),
+  onPermissionRequestCancelled: (callback) => ipcRenderer.on('permission-request-cancelled', callback),
   onPermissionResponse: (callback) => ipcRenderer.on('permission-response', callback),
   sendPermissionResponse: (requestId, allow, devices = {}) => ipcRenderer.send('permission-response', { requestId, allow, devices }),
   

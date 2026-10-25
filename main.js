@@ -3,6 +3,8 @@ const path = require('path');
 const { pathToFileURL } = require('url');
 const fs = require('fs');
 const fsPromises = require('fs').promises;
+const { clampProgress, calculateDownloadSpeed } = require('./download-utils');
+const { createPasscodeRecord, isValidPasscode, isValidPasscodeRecord, verifyPasscode } = require('./passcode-utils');
 
 if (process.platform === 'win32') {
   app.setAppUserModelId('com.baffynet.browser');
@@ -11,12 +13,160 @@ if (process.platform === 'win32') {
 let mainWindow;
 let extensions = [];
 const activeDownloads = new Map();
+const downloadSessions = new WeakSet();
 let deeplinkingUrl = null;
 let historyEnabled = true;
 let browsingHistory = [];
 let keybindsFile;
 let blocklistFile;
+let passcodeFile;
 let isolatedSession;
+const permissionSessions = new WeakSet();
+let passcodeRecord = null;
+let browserUnlocked = false;
+let failedPasscodeAttempts = 0;
+let passcodeRetryAfter = 0;
+
+function isMainRenderer(event) {
+  return mainWindow && !mainWindow.isDestroyed() && event.sender === mainWindow.webContents;
+}
+
+async function loadPasscode() {
+  try {
+    const contents = await fsPromises.readFile(passcodeFile, 'utf8');
+    const record = JSON.parse(contents);
+    if (!isValidPasscodeRecord(record)) {
+      throw new Error('PassCode file has an invalid format');
+    }
+    passcodeRecord = record;
+  } catch (error) {
+    if (error.code === 'ENOENT') {
+      passcodeRecord = null;
+      browserUnlocked = true;
+      return;
+    }
+    throw error;
+  }
+  browserUnlocked = false;
+}
+
+ipcMain.handle('get-passcode-status', (event) => {
+  if (!isMainRenderer(event)) throw new Error('Unauthorized PassCode status request');
+  return { enabled: !!passcodeRecord, locked: !!passcodeRecord && !browserUnlocked };
+});
+
+ipcMain.handle('unlock-passcode', async (event, passcode) => {
+  if (!isMainRenderer(event)) throw new Error('Unauthorized PassCode unlock request');
+  if (!passcodeRecord) {
+    browserUnlocked = true;
+    return { ok: true };
+  }
+  if (Date.now() < passcodeRetryAfter) {
+    return { ok: false, error: 'Too many attempts. Try again in a moment.' };
+  }
+  if (!isValidPasscode(passcode)) {
+    return { ok: false, error: 'Enter a valid PIN.' };
+  }
+
+  if (!await verifyPasscode(passcode, passcodeRecord)) {
+    failedPasscodeAttempts += 1;
+    if (failedPasscodeAttempts >= 5) {
+      failedPasscodeAttempts = 0;
+      passcodeRetryAfter = Date.now() + 30000;
+    }
+    return { ok: false, error: 'Incorrect PIN.' };
+  }
+
+  failedPasscodeAttempts = 0;
+  passcodeRetryAfter = 0;
+  browserUnlocked = true;
+  return { ok: true };
+});
+
+ipcMain.handle('set-passcode', async (event, passcode) => {
+  if (!isMainRenderer(event) || !browserUnlocked) throw new Error('PassCode settings are locked');
+  if (!isValidPasscode(passcode)) return { ok: false, error: 'PIN must be 4 to 12 digits.' };
+
+  const record = await createPasscodeRecord(passcode);
+  await fsPromises.writeFile(passcodeFile, JSON.stringify(record), { encoding: 'utf8', mode: 0o600 });
+  passcodeRecord = record;
+  return { ok: true };
+});
+
+ipcMain.handle('remove-passcode', async (event) => {
+  if (!isMainRenderer(event) || !browserUnlocked) throw new Error('PassCode settings are locked');
+  if (!passcodeRecord) return { ok: true };
+  await fsPromises.unlink(passcodeFile);
+  passcodeRecord = null;
+  return { ok: true };
+});
+
+function getPermissionOrigin(webContents, details, requestingOrigin) {
+  const candidates = [details?.requestingUrl, requestingOrigin, webContents?.getURL?.()];
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    try {
+      return new URL(candidate).origin;
+    } catch (error) {
+      continue;
+    }
+  }
+  return 'unknown';
+}
+
+function attachPermissionHandlers(browserSession) {
+  if (permissionSessions.has(browserSession)) return;
+  permissionSessions.add(browserSession);
+
+  browserSession.setPermissionRequestHandler((webContents, permission, callback, details = {}) => {
+    if (mainWindow && !mainWindow.isDestroyed() && webContents === mainWindow.webContents && permission === 'media') {
+      callback(true);
+      return;
+    }
+
+    if (!['media', 'geolocation'].includes(permission)) {
+      callback(false);
+      return;
+    }
+
+    const origin = getPermissionOrigin(webContents, details);
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      callback(false);
+      return;
+    }
+
+    const requestId = `${Date.now()}-${Math.random()}`;
+    mainWindow.webContents.send('permission-request', {
+      requestId,
+      permission,
+      origin,
+      mediaTypes: Array.isArray(details.mediaTypes) ? details.mediaTypes : []
+    });
+
+    let completed = false;
+    const finish = (allowed, devices) => {
+      if (completed) return;
+      completed = true;
+      clearTimeout(timeout);
+      ipcMain.removeListener('permission-response', responseHandler);
+      if (allowed && permission === 'media' && devices && !webContents.isDestroyed()) {
+        webContents.send('media-device-preferences', devices);
+      }
+      callback(!!allowed);
+    };
+
+    const timeout = setTimeout(() => {
+      finish(false);
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('permission-request-cancelled', requestId);
+      }
+    }, 30000);
+    const responseHandler = (event, response) => {
+      if (response?.requestId === requestId) finish(response.allow, response.devices);
+    };
+    ipcMain.on('permission-response', responseHandler);
+  });
+}
 
 function addToHistory(url, title) {
   if (!historyEnabled || !url || url.startsWith('javascript:') || url.startsWith('about:') || url.startsWith('data:')) return;
@@ -25,6 +175,58 @@ function addToHistory(url, title) {
   browsingHistory.unshift(entry);
   if (browsingHistory.length > 500) browsingHistory = browsingHistory.slice(0, 500);
   if (mainWindow && mainWindow.webContents) mainWindow.webContents.send('history-updated', browsingHistory);
+}
+
+function attachDownloadHandler(downloadSession) {
+  if (downloadSessions.has(downloadSession)) return;
+  downloadSessions.add(downloadSession);
+
+  downloadSession.on('will-download', (event, item) => {
+    const downloadId = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    const filename = path.basename(item.getFilename());
+    const filePath = path.join(app.getPath('downloads'), filename);
+    const startTime = Date.now();
+
+    item.setSavePath(filePath);
+    activeDownloads.set(downloadId, { item, startTime, filePath });
+    mainWindow?.webContents.send('download-started', {
+      id: downloadId,
+      filename,
+      startTime
+    });
+
+    item.on('updated', (event, state) => {
+      if (state !== 'progressing' || !mainWindow || mainWindow.isDestroyed()) return;
+
+      const receivedBytes = Number(item.getReceivedBytes()) || 0;
+      const totalBytes = Number(item.getTotalBytes()) || 0;
+      mainWindow.webContents.send('download-progress', {
+        id: downloadId,
+        progress: clampProgress(receivedBytes, totalBytes),
+        received: receivedBytes,
+        total: totalBytes,
+        filename,
+        startTime,
+        speed: calculateDownloadSpeed(receivedBytes, startTime)
+      });
+    });
+
+    item.once('done', (event, state) => {
+      const payload = { id: downloadId, filename, startTime };
+      if (state === 'completed') {
+        mainWindow?.webContents.send('download-complete', {
+          ...payload,
+          path: item.getSavePath()
+        });
+      } else {
+        mainWindow?.webContents.send('download-error', {
+          ...payload,
+          error: state === 'cancelled' ? 'Загрузка отменена' : 'Загрузка прервана'
+        });
+      }
+      activeDownloads.delete(downloadId);
+    });
+  });
 }
 
 // Обработка single-instance и deep links (Windows): если приложение уже запущено,
@@ -83,6 +285,9 @@ const setupGlobalWindowOpenHandler = () => {
   const { app } = require('electron')
   app.on('web-contents-created', (event, contents) => {
     try {
+      attachDownloadHandler(contents.session);
+      attachPermissionHandlers(contents.session);
+
       // Применяем обработчик для всех типов webContents — мы будем перенаправлять
       // запросы на открытие окон в `mainWindow`.
       contents.setWindowOpenHandler(({ url }) => {
@@ -208,58 +413,11 @@ function createWindow() {
     return { action: 'deny' };
   });
 
-  mainWindow.webContents.session.on('will-download', (event, item) => {
-    const downloadId = Date.now().toString();
-    const filePath = path.join(app.getPath('downloads'), item.getFilename());
-    
-    item.setSavePath(filePath);
-    activeDownloads.set(downloadId, {
-      item,
-      startTime: Date.now(),
-      filePath: filePath,
-      receivedBytes: 0,
-      totalBytes: 0
-    });
-
-    item.on('updated', (event, state) => {
-      if (state === 'progressing') {
-        const progress = item.getReceivedBytes() / item.getTotalBytes();
-        const percent = Math.round(progress * 100);
-        
-        mainWindow.webContents.send('download-progress', {
-          id: downloadId,
-          progress: percent,
-          received: item.getReceivedBytes(),
-          total: item.getTotalBytes(),
-          filename: item.getFilename()
-        });
-      }
-    });
-
-    item.on('done', (event, state) => {
-      if (state === 'completed') {
-        mainWindow.webContents.send('download-complete', {
-          id: downloadId,
-          path: item.getSavePath(),
-          filename: item.getFilename()
-        });
-      } else {
-        mainWindow.webContents.send('download-error', {
-          id: downloadId,
-          error: 'Загрузка прервана',
-          filename: item.getFilename()
-        });
-      }
-      activeDownloads.delete(downloadId);
-    });
-  });
-
   ipcMain.handle('cancel-download', (event, downloadId) => {
     const download = activeDownloads.get(String(downloadId));
     if (!download) return false;
 
     try {
-      // Electron safely ignores cancel() after the item has already finished.
       download.item.cancel();
       return true;
     } catch (error) {
@@ -268,69 +426,12 @@ function createWindow() {
     }
   });
 
-  // Permission handling: prompt UI for geolocation / media (camera/microphone)
-  const permissionsStore = new Map(); // key: `${origin}|${permission}` -> boolean
-  const mediaDeviceStore = new Map(); // key: `${origin}|media` -> selected device IDs
-  const permissionRequestHandler = (webContents, permission, callback, details) => {
-    const origin = details && details.requestingUrl ? new URL(details.requestingUrl).origin : (webContents.getURL && webContents.getURL()) || 'unknown';
-    const key = `${origin}|${permission}`;
-
-    // The browser UI needs a temporary stream to render the device preview.
-    if (webContents === mainWindow.webContents && permission === 'media') {
-      return callback(true);
-    }
-
-    if (permissionsStore.has(key)) {
-      if (permission === 'media' && mediaDeviceStore.has(key)) {
-        webContents.send('media-device-preferences', mediaDeviceStore.get(key));
-      }
-      return callback(permissionsStore.get(key));
-    }
-
-    // Only prompt for geolocation and media (camera/microphone)
-    const allowedTypes = ['media', 'geolocation'];
-    if (!allowedTypes.includes(permission)) {
-      return callback(false);
-    }
-
-    const requestId = `${Date.now()}-${Math.random()}`;
-    mainWindow.webContents.send('permission-request', { requestId, permission, origin, mediaTypes: details.mediaTypes || [] });
-
-    const timeout = setTimeout(() => {
-      callback(false);
-      ipcMain.removeListener('permission-response', responseHandler);
-    }, 30000);
-
-    const responseHandler = (event, resp) => {
-      if (resp && resp.requestId === requestId) {
-        clearTimeout(timeout);
-        permissionsStore.set(key, !!resp.allow);
-        if (permission === 'media' && resp.devices) {
-          mediaDeviceStore.set(key, resp.devices);
-          webContents.send('media-device-preferences', resp.devices);
-        }
-        callback(!!resp.allow);
-        ipcMain.removeListener('permission-response', responseHandler);
-      }
-    };
-
-    ipcMain.on('permission-response', responseHandler);
-  };
-
-  session.defaultSession.setPermissionRequestHandler(permissionRequestHandler);
-  if (isolatedSession) isolatedSession.setPermissionRequestHandler(permissionRequestHandler);
-
   // Exposed helpers for renderer to check or request permission programmatically
-  ipcMain.handle('check-permission', (event, tabId, permissionType, origin) => {
-    const key = `${origin}|${permissionType}`;
-    return permissionsStore.has(key) ? permissionsStore.get(key) : false;
-  });
+  ipcMain.handle('check-permission', () => false);
 
-  ipcMain.handle('request-permission', (event, tabId, permissionType, origin, force = false) => {
+  ipcMain.handle('request-permission', (event, tabId, permissionType, origin) => {
     return new Promise((resolve) => {
       const originHost = origin || 'unknown';
-      const key = `${originHost}|${permissionType}`;
-      if (permissionsStore.has(key) && !force) return resolve(permissionsStore.get(key));
 
       const requestId = `${Date.now()}-${Math.random()}`;
       mainWindow.webContents.send('permission-request', { requestId, permission: permissionType, origin: originHost, mediaTypes: [] });
@@ -338,12 +439,14 @@ function createWindow() {
       const timeout = setTimeout(() => {
         resolve(false);
         ipcMain.removeListener('permission-response', responseHandler);
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('permission-request-cancelled', requestId);
+        }
       }, 30000);
 
       const responseHandler = (event, resp) => {
         if (resp && resp.requestId === requestId) {
           clearTimeout(timeout);
-          permissionsStore.set(key, !!resp.allow);
           if (permissionType === 'media' && resp.devices) {
             mainWindow.webContents.send('media-device-preferences', resp.devices);
           }
@@ -358,6 +461,15 @@ function createWindow() {
 
   mainWindow.webContents.on('before-input-event', (event, input) => {
     const key = input.key.toLowerCase();
+    if (input.control && !input.shift && key === 'y') {
+      event.preventDefault();
+      if (browserUnlocked) mainWindow.webContents.send('open-passcode-system');
+      return;
+    }
+    if (passcodeRecord && !browserUnlocked) {
+      if (input.control || input.meta || input.alt) event.preventDefault();
+      return;
+    }
     const keybinds = getKeybinds();
 
     for (const [name, binding] of Object.entries(keybinds)) {
@@ -509,9 +621,16 @@ async function loadExtensions() {
   }
 }
 
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
+  passcodeFile = path.join(app.getPath('userData'), 'passcode.json');
+  await loadPasscode();
   isolatedSession = session.fromPartition('persist:baffynet', { cache: true });
+  attachPermissionHandlers(session.defaultSession);
+  attachPermissionHandlers(isolatedSession);
   createWindow();
+}).catch((error) => {
+  console.error('PassCode initialization error:', error);
+  app.quit();
 });
 
 ipcMain.on('open-extensions-folder', async () => {
@@ -539,7 +658,7 @@ ipcMain.on('reload-extensions', () => {
 });
 
 ipcMain.on('create-new-tab', (event, url = pathToFileURL(path.join(__dirname, 'public', 'homepage.html')).href) => {
-  mainWindow.webContents.send('create-new-tab', url);ra
+  mainWindow.webContents.send('create-new-tab', url);
 });
 
 ipcMain.on('close-current-tab', () => {

@@ -5,7 +5,8 @@
   "main": "main.js",
   "scripts": {
     "start": "electron .",
-    "build": "electron-builder"
+    "clean:dist": "node scripts/clean-dist.js",
+    "build": "npm run clean:dist && electron-builder --win"
   },
   "homepage": "https://github.com",
   "author": {
