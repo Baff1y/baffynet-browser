@@ -7,20 +7,63 @@
     </head>
     <body class="dark-theme">
       <div id="app">
+        <div id="window-titlebar">
+          <div id="window-title"><img class="brand-mark" src="logo.png" alt="BaffyNet logo"><span class="brand-name">BaffyNet</span></div>
+          <div id="window-controls">
+            <button type="button" id="window-minimize" aria-label="Minimize" title="Minimize">&#x2212;</button>
+            <button type="button" id="window-maximize" aria-label="Maximize" title="Maximize">&#x25A1;</button>
+            <button type="button" id="window-close" aria-label="Close" title="Close">&#x00D7;</button>
+          </div>
+        </div>
         <div id="control-panel">
           <div id="tab-bar">
             <button type="button" id="new-tab" class="tab-new">+</button>
           </div>
           <div id="toolbar">
-            <button type="button" id="back"><</button>
-            <button type="button" id="forward">></button>
-            <button type="button" id="reload">⟳</button>
-            <input id="url-bar" type="text" placeholder="Enter url or search request...">
-            <!-- Кнопки расширений и загрузок добавятся сюда через JS -->
+            <div class="navigation-controls" aria-label="Navigation">
+              <button type="button" id="back" aria-label="Go back" title="Go back">&#8249;</button>
+              <button type="button" id="forward" aria-label="Go forward" title="Go forward">&#8250;</button>
+              <button type="button" id="reload" aria-label="Reload page" title="Reload page">&#8635;</button>
+            </div>
+            <div id="url-bar-container" class="url-bar-container">
+              <input id="url-bar" type="text" placeholder="Enter url or search request...">
+              <!-- Toolbar buttons are inserted here by JavaScript. -->
+            </div>
           </div>
         </div>
         <div id="webviews-container"></div>
       </div>
+
+      <section id="passcode-lock-screen" class="passcode-screen" aria-labelledby="passcode-lock-title">
+        <form id="passcode-unlock-form" class="passcode-card">
+          <div class="passcode-brand">BAFFYNET</div>
+          <h1 id="passcode-lock-title">PassCode System</h1>
+          <p>Enter your PIN to unlock the browser.</p>
+          <label for="passcode-unlock-input">PIN code</label>
+          <input id="passcode-unlock-input" type="password" inputmode="numeric" autocomplete="current-password" maxlength="12" pattern="[0-9]{4,12}" required>
+          <button type="submit">Unlock browser</button>
+          <p id="passcode-lock-message" class="passcode-message" role="status">Checking PassCode System…</p>
+        </form>
+      </section>
+
+      <section id="passcode-system-modal" class="passcode-screen hidden" aria-labelledby="passcode-system-title">
+        <div class="passcode-card">
+          <button id="passcode-system-close" class="passcode-close" type="button" aria-label="Close">×</button>
+          <div class="passcode-brand">BAFFYNET</div>
+          <h1 id="passcode-system-title">PassCode System</h1>
+          <p class="passcode-shortcut">Open this panel anytime with Ctrl+Y.</p>
+          <p id="passcode-system-status"></p>
+          <form id="passcode-set-form">
+            <label for="passcode-new-input">New PIN (4–12 digits)</label>
+            <input id="passcode-new-input" type="password" inputmode="numeric" autocomplete="new-password" minlength="4" maxlength="12" pattern="[0-9]{4,12}" required>
+            <label for="passcode-confirm-input">Confirm PIN</label>
+            <input id="passcode-confirm-input" type="password" inputmode="numeric" autocomplete="new-password" minlength="4" maxlength="12" pattern="[0-9]{4,12}" required>
+            <button type="submit">Set PIN</button>
+          </form>
+          <button id="passcode-remove-button" class="passcode-remove" type="button">Remove PIN</button>
+          <p id="passcode-system-message" class="passcode-message" role="status"></p>
+        </div>
+      </section>
 
       <div id="url-prompt-modal" class="modal hidden">
         <div class="modal-content">
@@ -110,106 +153,137 @@
           }
         }
         
-        function cancelDownload(downloadId) {
-          window.electronAPI.cancelDownload(downloadId);
+        async function cancelDownload(downloadId) {
+          let cancelled = false;
+          try {
+            cancelled = await window.electronAPI.cancelDownload(downloadId);
+          } catch (error) {
+            console.error('Download cancellation failed:', error);
+          }
+          if (!cancelled) return;
+
           const item = document.getElementById(`download-${downloadId}`);
           if (item) {
             item.classList.remove('download-active');
             item.classList.add('download-error');
             item.querySelector('.download-status').textContent = '[X] Canceled';
+            const cancelButton = item.querySelector('button');
+            if (cancelButton) cancelButton.remove();
             updateDownloadsCount();
           }
         }
+
+        function ensureDownloadItem(data) {
+          let item = document.getElementById(`download-${data.id}`);
+          if (item) return item;
+
+          item = document.createElement('div');
+          item.id = `download-${data.id}`;
+          item.className = 'download-item download-active';
+
+          const content = document.createElement('div');
+          content.style.cssText = 'padding: 10px; border-bottom: 1px solid var(--border-color);';
+          const heading = document.createElement('div');
+          heading.style.cssText = 'display: flex; justify-content: space-between; align-items: center; margin-bottom: 5px;';
+          const filename = document.createElement('div');
+          filename.className = 'download-filename';
+          filename.style.cssText = 'font-weight: bold; flex: 1; font-size: 12px; overflow-wrap: anywhere;';
+          filename.textContent = data.filename;
+          const percent = document.createElement('div');
+          percent.className = 'download-percent';
+          percent.style.cssText = 'font-weight: bold; margin-left: 10px;';
+          percent.textContent = '0%';
+          heading.append(filename, percent);
+
+          const progressTrack = document.createElement('div');
+          progressTrack.style.cssText = 'background: var(--border-color); border-radius: 10px; margin: 5px 0; height: 20px; position: relative;';
+          const progressBar = document.createElement('div');
+          progressBar.className = 'download-progress-bar';
+          progressBar.style.cssText = 'background: #47a3ff; height: 100%; border-radius: 10px; width: 0%; transition: width 0.3s ease; display: flex; align-items: center; justify-content: center; color: white; font-size: 12px; font-weight: bold;';
+          progressTrack.appendChild(progressBar);
+
+          const details = document.createElement('div');
+          details.style.cssText = 'display: flex; justify-content: space-between; align-items: center; font-size: 12px; color: #888;';
+          const size = document.createElement('div');
+          size.className = 'download-size';
+          size.textContent = '0 MB / --';
+          const status = document.createElement('div');
+          status.className = 'download-status';
+          status.textContent = 'Starting...';
+          const cancelButton = document.createElement('button');
+          cancelButton.textContent = 'Cancel';
+          cancelButton.style.cssText = 'padding: 2px 8px; font-size: 11px; background: #ff4444; color: white; border: none; border-radius: 3px;';
+          cancelButton.addEventListener('click', () => cancelDownload(data.id));
+          details.append(size, status, cancelButton);
+
+          content.append(heading, progressTrack, details);
+          item.appendChild(content);
+          document.getElementById('downloads-list').prepend(item);
+          updateDownloadsCount();
+          return item;
+        }
+
+        window.electronAPI.onDownloadStarted((event, data) => {
+          ensureDownloadItem(data);
+        });
         
         window.electronAPI.onDownloadProgress((event, data) => {
-          let item = document.getElementById(`download-${data.id}`);
-          
-          if (!item) {
-            item = document.createElement('div');
-            item.id = `download-${data.id}`;
-            item.className = 'download-item download-active';
-            item.innerHTML = `
-              <div style="padding: 10px; border-bottom: 1px solid var(--border-color);">
-                <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 5px;">
-                  <div class="download-filename" style="font-weight: bold; flex: 1; font-size: 12px;">${data.filename}</div>
-                  <div class="download-percent" style="font-weight: bold; margin-left: 10px;">0%</div>
-                </div>
-                <div style="background: var(--border-color); border-radius: 10px; margin: 5px 0; height: 20px; position: relative;">
-                  <div class="download-progress-bar" style="background: #47a3ff; height: 100%; border-radius: 10px; width: 0%; 
-                          transition: width 0.3s ease; display: flex; align-items: center; justify-content: center; 
-                          color: white; font-size: 12px; font-weight: bold;"></div>
-                </div>
-                <div style="display: flex; justify-content: space-between; align-items: center; font-size: 12px; color: #888;">
-                  <div class="download-size">0 MB / 0 MB</div>
-                  <div class="download-status">Downloading...</div>
-                  <button onclick="cancelDownload('${data.id}')" style="padding: 2px 8px; font-size: 11px; background: #ff4444; color: white; border: none; border-radius: 3px;">Cancel</button>
-                </div>
-              </div>
-            `;
-            document.getElementById('downloads-list').prepend(item);
-          }
+          const item = ensureDownloadItem(data);
           
           const receivedMB = (data.received / (1024 * 1024)).toFixed(1);
-          const totalMB = (data.total / (1024 * 1024)).toFixed(1);
+          const totalMB = data.total > 0 ? `${(data.total / (1024 * 1024)).toFixed(1)} MB` : 'Unknown size';
           const speed = calculateSpeed(data);
           
           item.querySelector('.download-percent').textContent = `${data.progress}%`;
           item.querySelector('.download-progress-bar').textContent = `${data.progress}%`;
           item.querySelector('.download-progress-bar').style.width = `${data.progress}%`;
-          item.querySelector('.download-size').textContent = `${receivedMB} MB / ${totalMB} MB`;
+          item.querySelector('.download-size').textContent = `${receivedMB} MB / ${totalMB}`;
           item.querySelector('.download-status').textContent = `${speed}/s`;
           
           updateDownloadsCount();
         });
         
         window.electronAPI.onDownloadComplete((event, data) => {
-          const item = document.getElementById(`download-${data.id}`);
-          if (item) {
-            item.classList.remove('download-active');
-            item.classList.add('download-complete');
-            item.querySelector('.download-status').innerHTML = '[V] <strong>Ready</strong>';
-            item.querySelector('.download-progress-bar').style.background = '#4CAF50';
-            
-            const cancelBtn = item.querySelector('button');
-            if (cancelBtn) cancelBtn.remove();
-            
-            const openBtn = document.createElement('button');
-            openBtn.textContent = 'Open';
-            openBtn.onclick = () => {
-              if (window.electronAPI && window.electronAPI.showItemInFolder) {
-                window.electronAPI.showItemInFolder(data.path);
-              } else {
-                // Fallback: open downloads folder if showItemInFolder isn't available
-                window.electronAPI.openDownloadFolder();
-              }
-            };
-            openBtn.style = 'padding: 2px 8px; font-size: 11px; margin-left: 5px; background: #4CAF50; color: white; border: none; border-radius: 3px;';
-            item.querySelector('.download-status').appendChild(openBtn);
-            
-            updateDownloadsCount();
-          }
+          const item = ensureDownloadItem(data);
+          item.classList.remove('download-active');
+          item.classList.add('download-complete');
+          item.querySelector('.download-percent').textContent = '100%';
+          item.querySelector('.download-progress-bar').textContent = '100%';
+          item.querySelector('.download-progress-bar').style.width = '100%';
+          item.querySelector('.download-progress-bar').style.background = '#4CAF50';
+          item.querySelector('.download-status').textContent = 'Ready';
+          const cancelBtn = item.querySelector('button');
+          if (cancelBtn) cancelBtn.remove();
+
+          const openBtn = document.createElement('button');
+          openBtn.textContent = 'Show in folder';
+          openBtn.addEventListener('click', () => window.electronAPI.showItemInFolder(data.path));
+          openBtn.style.cssText = 'padding: 2px 8px; font-size: 11px; margin-left: 5px; background: #4CAF50; color: white; border: none; border-radius: 3px;';
+          item.querySelector('.download-status').appendChild(openBtn);
+          updateDownloadsCount();
         });
         
         window.electronAPI.onDownloadError((event, data) => {
-          const item = document.getElementById(`download-${data.id}`);
-          if (item) {
-            item.classList.remove('download-active');
-            item.classList.add('download-error');
-            item.querySelector('.download-status').textContent = 'Error :(';
-            item.querySelector('.download-progress-bar').style.background = '#ff4444';
-            updateDownloadsCount();
-          }
+          const item = ensureDownloadItem(data);
+          item.classList.remove('download-active');
+          item.classList.add('download-error');
+          item.querySelector('.download-status').textContent = data.error || 'Download failed';
+          item.querySelector('.download-progress-bar').style.background = '#ff4444';
+          const cancelBtn = item.querySelector('button');
+          if (cancelBtn) cancelBtn.remove();
+          updateDownloadsCount();
         });
         
         function calculateSpeed(data) {
-          const timeElapsed = (Date.now() - (data.startTime || Date.now())) / 1000;
-          const speed = data.received / (timeElapsed || 1);
-          
+          const received = Number(data.received) || 0;
+          const startTime = Number(data.startTime) || Date.now();
+          const timeElapsed = Math.max((Date.now() - startTime) / 1000, 1);
+          const speed = received / timeElapsed;
+
           if (speed > 1024 * 1024) {
             return (speed / (1024 * 1024)).toFixed(1) + ' MB';
-          } else {
-            return (speed / 1024).toFixed(1) + ' KB';
           }
+          return (speed / 1024).toFixed(1) + ' KB';
         }
 
         // Legacy compatibility: keep a small shim object that forwards to electronAPI
