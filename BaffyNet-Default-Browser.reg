@@ -1,0 +1,35 @@
+Windows Registry Editor Version 5.00
+
+; Registers BaffyNet as a browser choice for the current Windows user.
+; Import this file, then choose BaffyNet in Windows Default apps settings.
+
+[HKEY_CURRENT_USER\Software\Classes\BaffyNetURL]
+@="BaffyNet URL"
+"URL Protocol"=""
+
+[HKEY_CURRENT_USER\Software\Classes\BaffyNetURL\DefaultIcon]
+@=hex(2):25,00,4c,00,4f,00,43,00,41,00,4c,00,41,00,50,00,50,00,44,00,41,00,54,00,41,00,25,00,5c,00,50,00,72,00,6f,00,67,00,72,00,61,00,6d,00,73,00,5c,00,62,00,61,00,66,00,66,00,79,00,6e,00,65,00,74,00,5c,00,62,00,61,00,66,00,66,00,79,00,6e,00,65,00,74,00,2e,00,65,00,78,00,65,00,2c,00,30,00,00,00
+
+[HKEY_CURRENT_USER\Software\Classes\BaffyNetURL\shell\open\command]
+@=hex(2):22,00,25,00,4c,00,4f,00,43,00,41,00,4c,00,41,00,50,00,50,00,44,00,41,00,54,00,41,00,25,00,5c,00,50,00,72,00,6f,00,67,00,72,00,61,00,6d,00,73,00,5c,00,62,00,61,00,66,00,66,00,79,00,6e,00,65,00,74,00,5c,00,62,00,61,00,66,00,66,00,79,00,6e,00,65,00,74,00,2e,00,65,00,78,00,65,00,22,00,20,00,22,00,25,00,31,00,22,00,00,00
+
+[HKEY_CURRENT_USER\Software\Clients\StartMenuInternet\BaffyNet]
+@="BaffyNet"
+
+[HKEY_CURRENT_USER\Software\Clients\StartMenuInternet\BaffyNet\DefaultIcon]
+@=hex(2):25,00,4c,00,4f,00,43,00,41,00,4c,00,41,00,50,00,50,00,44,00,41,00,54,00,41,00,25,00,5c,00,50,00,72,00,6f,00,67,00,72,00,61,00,6d,00,73,00,5c,00,62,00,61,00,66,00,66,00,79,00,6e,00,65,00,74,00,5c,00,62,00,61,00,66,00,66,00,79,00,6e,00,65,00,74,00,2e,00,65,00,78,00,65,00,2c,00,30,00,00,00
+
+[HKEY_CURRENT_USER\Software\Clients\StartMenuInternet\BaffyNet\shell\open\command]
+@=hex(2):22,00,25,00,4c,00,4f,00,43,00,41,00,4c,00,41,00,50,00,50,00,44,00,41,00,54,00,41,00,25,00,5c,00,50,00,72,00,6f,00,67,00,72,00,61,00,6d,00,73,00,5c,00,62,00,61,00,66,00,66,00,79,00,6e,00,65,00,74,00,5c,00,62,00,61,00,66,00,66,00,79,00,6e,00,65,00,74,00,2e,00,65,00,78,00,65,00,22,00,00,00
+
+[HKEY_CURRENT_USER\Software\Clients\StartMenuInternet\BaffyNet\Capabilities]
+"ApplicationName"="BaffyNet"
+"ApplicationDescription"="BaffyNet web browser"
+"ApplicationIcon"=hex(2):25,00,4c,00,4f,00,43,00,41,00,4c,00,41,00,50,00,50,00,44,00,41,00,54,00,41,00,25,00,5c,00,50,00,72,00,6f,00,67,00,72,00,61,00,6d,00,73,00,5c,00,62,00,61,00,66,00,66,00,79,00,6e,00,65,00,74,00,5c,00,62,00,61,00,66,00,66,00,79,00,6e,00,65,00,74,00,2e,00,65,00,78,00,65,00,2c,00,30,00,00,00
+
+[HKEY_CURRENT_USER\Software\Clients\StartMenuInternet\BaffyNet\Capabilities\URLAssociations]
+"http"="BaffyNetURL"
+"https"="BaffyNetURL"
+
+[HKEY_CURRENT_USER\Software\RegisteredApplications]
+"BaffyNet"="Software\\Clients\\StartMenuInternet\\BaffyNet\\Capabilities"

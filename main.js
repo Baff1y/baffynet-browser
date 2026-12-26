@@ -1,10 +1,17 @@
-const { app, BrowserWindow, Menu, ipcMain, session, shell, globalShortcut } = require('electron');
+const { app, BrowserWindow, Menu, ipcMain, session, shell, dialog, globalShortcut } = require('electron');
 const path = require('path');
+const os = require('os');
 const { pathToFileURL } = require('url');
 const fs = require('fs');
 const fsPromises = require('fs').promises;
 const { clampProgress, calculateDownloadSpeed } = require('./download-utils');
 const { createPasscodeRecord, isValidPasscode, isValidPasscodeRecord, verifyPasscode } = require('./passcode-utils');
+const {
+  createPermissionDecision,
+  getRememberedPermission,
+  loadRememberedPermissions,
+  permissionKey
+} = require('./permission-utils');
 
 if (process.platform === 'win32') {
   app.setAppUserModelId('com.baffynet.browser');
@@ -20,8 +27,11 @@ let browsingHistory = [];
 let keybindsFile;
 let blocklistFile;
 let passcodeFile;
+let sitePermissionsFile;
 let isolatedSession;
 const permissionSessions = new WeakSet();
+let savedSitePermissions = new Map();
+let sitePermissionWriteQueue = Promise.resolve();
 let passcodeRecord = null;
 let browserUnlocked = false;
 let failedPasscodeAttempts = 0;
@@ -114,6 +124,51 @@ function getPermissionOrigin(webContents, details, requestingOrigin) {
   return 'unknown';
 }
 
+async function loadSitePermissions() {
+  try {
+    const contents = await fsPromises.readFile(sitePermissionsFile, 'utf8');
+    savedSitePermissions = loadRememberedPermissions(JSON.parse(contents));
+  } catch (error) {
+    if (error.code === 'ENOENT') {
+      savedSitePermissions = new Map();
+      return;
+    }
+    savedSitePermissions = new Map();
+    console.error('Could not load saved site permissions:', error);
+  }
+}
+
+async function saveSitePermission(origin, permission, allow, devices, mediaTypes) {
+  const key = permissionKey(origin, permission);
+  const rule = createPermissionDecision(origin, permission, allow, devices, mediaTypes);
+  if (!key || !rule) return false;
+  if (!sitePermissionsFile) throw new Error('Site permission storage is not initialized');
+
+  const operation = sitePermissionWriteQueue.then(async () => {
+    const updatedPermissions = new Map(savedSitePermissions);
+    updatedPermissions.set(key, rule);
+    await fsPromises.writeFile(
+      sitePermissionsFile,
+      JSON.stringify(Object.fromEntries(updatedPermissions), null, 2),
+      { encoding: 'utf8', mode: 0o600 }
+    );
+    savedSitePermissions = updatedPermissions;
+    return true;
+  });
+  sitePermissionWriteQueue = operation.catch(() => {});
+  return operation;
+}
+
+async function clearSitePermissions() {
+  if (!sitePermissionsFile) throw new Error('Site permission storage is not initialized');
+  const operation = sitePermissionWriteQueue.then(async () => {
+    await fsPromises.writeFile(sitePermissionsFile, '{}', { encoding: 'utf8', mode: 0o600 });
+    savedSitePermissions = new Map();
+  });
+  sitePermissionWriteQueue = operation.catch(() => {});
+  return operation;
+}
+
 function attachPermissionHandlers(browserSession) {
   if (permissionSessions.has(browserSession)) return;
   permissionSessions.add(browserSession);
@@ -135,12 +190,26 @@ function attachPermissionHandlers(browserSession) {
       return;
     }
 
+    const mediaTypes = Array.isArray(details.mediaTypes) ? details.mediaTypes : [];
+    const rememberedPermission = getRememberedPermission(savedSitePermissions, origin, permission, mediaTypes);
+    if (rememberedPermission) {
+      if (rememberedPermission.allow && permission === 'media' && !webContents.isDestroyed()) {
+        webContents.send('media-device-preferences', {
+          ...rememberedPermission.devices,
+          allowCamera: rememberedPermission.allowedMediaTypes.includes('video'),
+          allowMicrophone: rememberedPermission.allowedMediaTypes.includes('audio')
+        });
+      }
+      callback(rememberedPermission.allow);
+      return;
+    }
+
     const requestId = `${Date.now()}-${Math.random()}`;
     mainWindow.webContents.send('permission-request', {
       requestId,
       permission,
       origin,
-      mediaTypes: Array.isArray(details.mediaTypes) ? details.mediaTypes : []
+      mediaTypes
     });
 
     let completed = false;
@@ -161,8 +230,26 @@ function attachPermissionHandlers(browserSession) {
         mainWindow.webContents.send('permission-request-cancelled', requestId);
       }
     }, 30000);
-    const responseHandler = (event, response) => {
-      if (response?.requestId === requestId) finish(response.allow, response.devices);
+    let responding = false;
+    const responseHandler = async (event, response) => {
+      if (!mainWindow || mainWindow.isDestroyed() || completed || responding ||
+          event.sender !== mainWindow.webContents || response?.requestId !== requestId) return;
+      responding = true;
+      clearTimeout(timeout);
+      if (response.remember === true) {
+        try {
+          const saved = await saveSitePermission(origin, permission, response.allow, response.devices, mediaTypes);
+          if (!saved && mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('permission-remember-failed', { requestId });
+          }
+        } catch (error) {
+          console.error('Could not save trusted site permission:', error);
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('permission-remember-failed', { requestId });
+          }
+        }
+      }
+      finish(response.allow, response.devices);
     };
     ipcMain.on('permission-response', responseHandler);
   });
@@ -427,35 +514,82 @@ function createWindow() {
   });
 
   // Exposed helpers for renderer to check or request permission programmatically
-  ipcMain.handle('check-permission', () => false);
+  ipcMain.handle('check-permission', (event, tabId, permissionType, origin) => {
+    if (!isMainRenderer(event)) throw new Error('Unauthorized permission check');
+    return getRememberedPermission(savedSitePermissions, origin, permissionType, [])?.allow === true;
+  });
 
-  ipcMain.handle('request-permission', (event, tabId, permissionType, origin) => {
+  ipcMain.handle('clear-site-permissions', async (event) => {
+    if (!isMainRenderer(event)) throw new Error('Unauthorized site permission reset');
+    await clearSitePermissions();
+    return true;
+  });
+
+  ipcMain.handle('get-local-ip-addresses', (event) => {
+    if (!isMainRenderer(event)) throw new Error('Unauthorized local network information request');
+    const addresses = Object.values(os.networkInterfaces())
+      .flatMap(interfaces => interfaces || [])
+      .filter(address => !address.internal && (address.family === 'IPv4' || address.family === 4))
+      .map(address => address.address);
+    return Array.from(new Set(addresses));
+  });
+
+  ipcMain.handle('request-permission', async (event, tabId, permissionType, origin, force = false) => {
+    if (!isMainRenderer(event)) throw new Error('Unauthorized permission request');
+    const originHost = origin || 'unknown';
+    const mediaTypes = permissionType === 'media' ? ['audio', 'video'] : [];
+    const rememberedPermission = getRememberedPermission(savedSitePermissions, originHost, permissionType, mediaTypes);
+    if (!force && rememberedPermission) return rememberedPermission.allow;
+    if (!mainWindow || mainWindow.isDestroyed()) return false;
+
     return new Promise((resolve) => {
-      const originHost = origin || 'unknown';
-
       const requestId = `${Date.now()}-${Math.random()}`;
-      mainWindow.webContents.send('permission-request', { requestId, permission: permissionType, origin: originHost, mediaTypes: [] });
-
-      const timeout = setTimeout(() => {
-        resolve(false);
+      let settled = false;
+      const cleanup = () => {
+        clearTimeout(timeout);
         ipcMain.removeListener('permission-response', responseHandler);
+      };
+      const timeout = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(false);
         if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.webContents.send('permission-request-cancelled', requestId);
         }
       }, 30000);
 
-      const responseHandler = (event, resp) => {
-        if (resp && resp.requestId === requestId) {
-          clearTimeout(timeout);
-          if (permissionType === 'media' && resp.devices) {
-            mainWindow.webContents.send('media-device-preferences', resp.devices);
+      const responseHandler = async (responseEvent, response) => {
+        if (settled || !mainWindow || mainWindow.isDestroyed() ||
+            responseEvent.sender !== mainWindow.webContents || response?.requestId !== requestId) return;
+        settled = true;
+        cleanup();
+        if (response.remember === true) {
+          try {
+            const saved = await saveSitePermission(originHost, permissionType, response.allow, response.devices, mediaTypes);
+            if (!saved && mainWindow && !mainWindow.isDestroyed()) {
+              mainWindow.webContents.send('permission-remember-failed', { requestId });
+            }
+          } catch (error) {
+            console.error('Could not save trusted site permission:', error);
+            if (mainWindow && !mainWindow.isDestroyed()) {
+              mainWindow.webContents.send('permission-remember-failed', { requestId });
+            }
           }
-          resolve(!!resp.allow);
-          ipcMain.removeListener('permission-response', responseHandler);
         }
+        if (permissionType === 'media' && response.devices && mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('media-device-preferences', response.devices);
+        }
+        resolve(!!response.allow);
       };
 
       ipcMain.on('permission-response', responseHandler);
+      mainWindow.webContents.send('permission-request', {
+        requestId,
+        permission: permissionType,
+        origin: originHost,
+        mediaTypes
+      });
     });
   });
 
@@ -523,6 +657,9 @@ function createWindow() {
       case 'open-request-inspector':
         mainWindow.webContents.send('open-request-inspector');
         break;
+      case 'open-split-view':
+        mainWindow.webContents.send('open-split-view');
+        break;
       case 'open-tabs':
         mainWindow.webContents.send('con');
         break;
@@ -540,9 +677,6 @@ function createWindow() {
         break;
       case 'undo-action':
         mainWindow.webContents.send('undo-action');
-        break;
-      case 'text-to-speech':
-        mainWindow.webContents.send('text-to-speech');
         break;
       case 'switch-tab-0':
       case 'switch-tab-1':
@@ -571,12 +705,7 @@ app.on('open-url', (event, url) => {
   if (mainWindow) {
     mainWindow.webContents.send('create-new-tab', url);
   } else {
-    app.whenReady().then(() => {
-      createWindow();
-      mainWindow.webContents.once('did-finish-load', () => {
-        mainWindow.webContents.send('create-new-tab', url);
-      });
-    });
+    deeplinkingUrl = url;
   }
 });
 
@@ -623,7 +752,9 @@ async function loadExtensions() {
 
 app.whenReady().then(async () => {
   passcodeFile = path.join(app.getPath('userData'), 'passcode.json');
+  sitePermissionsFile = path.join(app.getPath('userData'), 'site-permissions.json');
   await loadPasscode();
+  await loadSitePermissions();
   isolatedSession = session.fromPartition('persist:baffynet', { cache: true });
   attachPermissionHandlers(session.defaultSession);
   attachPermissionHandlers(isolatedSession);
@@ -773,6 +904,7 @@ const defaultKeybinds = {
    newTab: { key: 't', ctrl: true, shift: false, action: 'new-tab' },
    closeTab: { key: 'w', ctrl: true, shift: false, action: 'close-tab' },
   requestInspector: { key: 'x', ctrl: true, shift: false, action: 'open-request-inspector' },
+  splitView: { key: 's', ctrl: true, shift: false, action: 'open-split-view' },
 switchTab0: { key: '0', ctrl: true, shift: false, action: 'switch-tab-0' },
    switchTab1: { key: '1', ctrl: true, shift: false, action: 'switch-tab-1' },
    switchTab2: { key: '2', ctrl: true, shift: false, action: 'switch-tab-2' },
@@ -785,7 +917,6 @@ switchTab0: { key: '0', ctrl: true, shift: false, action: 'switch-tab-0' },
    switchTab9: { key: '9', ctrl: true, shift: false, action: 'switch-tab-9' },
   reopenTab: { key: 'e', ctrl: true, shift: true, action: 'undo-action' },
 blocker: { key: 'b', ctrl: true, shift: false, action: 'open-blocker' },
-    textToSpeech: { key: 'p', ctrl: true, shift: true, action: 'text-to-speech' },
     openHistory: { key: 'p', ctrl: true, shift: false, action: 'open-history' }
 };
 
@@ -822,6 +953,25 @@ function getKeybinds() {
   return { ...defaultKeybinds, ...customKeybinds };
 }
 
+app.on('web-contents-created', (event, contents) => {
+  contents.on('before-input-event', (inputEvent, input) => {
+    const binding = getKeybinds().splitView;
+    if (!mainWindow || contents.hostWebContents !== mainWindow.webContents || !binding) return;
+
+    const key = input.key.toLowerCase();
+    if (input.type === 'keyDown' &&
+        input.control === binding.ctrl &&
+        input.shift === binding.shift &&
+        !input.alt &&
+        !input.meta &&
+        key === binding.key &&
+        binding.action === 'open-split-view') {
+      inputEvent.preventDefault();
+      mainWindow.webContents.send('open-split-view');
+    }
+  });
+});
+
 ipcMain.handle('get-keybinds', () => getKeybinds());
 ipcMain.handle('set-keybinds', async (event, keybinds) => {
   customKeybinds = keybinds;
@@ -830,6 +980,92 @@ ipcMain.handle('set-keybinds', async (event, keybinds) => {
     mainWindow.webContents.send('keybinds-updated', getKeybinds());
   }
   return true;
+});
+
+ipcMain.handle('save-page-html', async (event, url, html) => {
+  if (!isMainRenderer(event)) throw new Error('Unauthorized website save request');
+  if (typeof html !== 'string' || !html.trim()) throw new Error('Website HTML is empty');
+
+  let fileName = 'website.html';
+  try {
+    const pageUrl = new URL(url);
+    const lastSegment = decodeURIComponent(pageUrl.pathname.split('/').filter(Boolean).pop() || pageUrl.hostname || 'website');
+    const safeName = lastSegment
+      .replace(/\.[^.]+$/, '')
+      .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
+      .replace(/[. ]+$/g, '')
+      .slice(0, 120);
+    if (safeName) fileName = `${safeName}.html`;
+  } catch (error) {
+    console.warn('Could not derive a filename from the page URL:', error);
+  }
+
+  const result = await dialog.showSaveDialog(mainWindow, {
+    title: 'Save website as HTML',
+    defaultPath: path.join(app.getPath('downloads'), fileName),
+    filters: [{ name: 'HTML files', extensions: ['html', 'htm'] }]
+  });
+  if (result.canceled || !result.filePath) return { canceled: true, filePath: null };
+
+  await fsPromises.writeFile(result.filePath, html, 'utf8');
+  return { canceled: false, filePath: result.filePath };
+});
+
+ipcMain.handle('copy-webview-image', (event, webContentsId, x, y) => {
+  if (!isMainRenderer(event)) throw new Error('Unauthorized image copy request');
+  if (!Number.isInteger(webContentsId) || !Number.isFinite(x) || !Number.isFinite(y) || x < 0 || y < 0) {
+    throw new Error('Invalid image copy coordinates');
+  }
+
+  const guest = require('electron').webContents.fromId(webContentsId);
+  if (!guest || guest.hostWebContents !== event.sender) {
+    throw new Error('Image copy request does not belong to the browser window');
+  }
+
+  guest.copyImageAt(x, y);
+  return true;
+});
+
+ipcMain.handle('print-selected-text', async (event, text) => {
+  if (!isMainRenderer(event)) throw new Error('Unauthorized print request');
+  if (typeof text !== 'string' || !text.trim()) throw new Error('No selected text to print');
+
+  const printableText = text.slice(0, 10000);
+  const escapedText = printableText
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+  const html = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Print selection</title><style>body{margin:24mm;font:12pt/1.5 Arial,sans-serif;color:#111}pre{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;font:inherit}</style></head><body><pre>${escapedText}</pre></body></html>`;
+  let printWindow;
+
+  try {
+    printWindow = new BrowserWindow({
+      parent: mainWindow,
+      show: false,
+      width: 640,
+      height: 480,
+      autoHideMenuBar: true,
+      webPreferences: { nodeIntegration: false, contextIsolation: true, sandbox: true }
+    });
+    await printWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
+
+    return await new Promise((resolve) => {
+      printWindow.webContents.print({ silent: false }, (success, failureReason) => {
+        const cancelled = !success && /cancel/i.test(failureReason || '');
+        if (!success && !cancelled) {
+          console.error('Could not print selected text:', failureReason);
+        }
+        resolve({ success, cancelled, error: success || cancelled ? null : failureReason });
+      });
+    });
+  } catch (error) {
+    console.error('Could not open print dialog for selected text:', error);
+    throw error;
+  } finally {
+    if (printWindow && !printWindow.isDestroyed()) printWindow.close();
+  }
 });
 
 // Open the user's downloads folder
@@ -1041,7 +1277,7 @@ ipcMain.handle('block-request-site', async (event, site) => {
 app.whenReady().then(async () => {
   keybindsFile = path.join(app.getPath('userData'), 'keybinds.json');
   blocklistFile = path.join(app.getPath('userData'), 'blocklist.json');
-  
+
   loadBlocklist().catch(error => console.error('Blocklist initialization error:', error));
   setupNavigationBlocker();
   loadKeybinds().catch(() => {});

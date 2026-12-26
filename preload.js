@@ -28,6 +28,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
   unlockPasscode: (passcode) => ipcRenderer.invoke('unlock-passcode', passcode),
   setPasscode: (passcode) => ipcRenderer.invoke('set-passcode', passcode),
   removePasscode: () => ipcRenderer.invoke('remove-passcode'),
+  printSelectedText: (text) => ipcRenderer.invoke('print-selected-text', text),
+  savePageHtml: (url, html) => ipcRenderer.invoke('save-page-html', url, html),
+  copyWebviewImage: (webContentsId, x, y) => ipcRenderer.invoke('copy-webview-image', webContentsId, x, y),
   
   openExtensionsFolder: () => ipcRenderer.send('open-extensions-folder'),
   showExtensionPopup: (extensionId) => ipcRenderer.send('show-extension-popup', extensionId),
@@ -48,10 +51,13 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // Новые функции для системы разрешений
   requestPermission: (tabId, permissionType, origin, force = false) => ipcRenderer.invoke('request-permission', tabId, permissionType, origin, force),
   checkPermission: (tabId, permissionType, origin) => ipcRenderer.invoke('check-permission', tabId, permissionType, origin),
+  clearSitePermissions: () => ipcRenderer.invoke('clear-site-permissions'),
+  getLocalIpAddresses: () => ipcRenderer.invoke('get-local-ip-addresses'),
   onPermissionRequest: (callback) => ipcRenderer.on('permission-request', callback),
   onPermissionRequestCancelled: (callback) => ipcRenderer.on('permission-request-cancelled', callback),
+  onPermissionRememberFailed: (callback) => ipcRenderer.on('permission-remember-failed', callback),
   onPermissionResponse: (callback) => ipcRenderer.on('permission-response', callback),
-  sendPermissionResponse: (requestId, allow, devices = {}) => ipcRenderer.send('permission-response', { requestId, allow, devices }),
+  sendPermissionResponse: (requestId, allow, devices = {}, remember = false) => ipcRenderer.send('permission-response', { requestId, allow, devices, remember }),
   
   // Функции для блокировщика сайтов
   onOpenBlocker: (callback) => ipcRenderer.on('open-blocker', callback),
@@ -90,8 +96,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
   onRenameKeybinds: (callback) => ipcRenderer.on('rename-keybinds', callback),
   onCustomHotkeys: (callback) => ipcRenderer.on('custom-hotkeys', callback),
   
-  // Text to speech handler
-  onTextToSpeech: (callback) => ipcRenderer.on('text-to-speech', callback),
   onWebsiteFullscreen: (callback) => ipcRenderer.on('website-fullscreen', callback),
   setWebsiteFullscreen: (isFullscreen) => ipcRenderer.send('set-website-fullscreen', !!isFullscreen)
 })
